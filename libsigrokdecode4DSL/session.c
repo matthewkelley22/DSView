@@ -25,8 +25,6 @@
 #include <glib.h>
 #include "log.h"
 
-SRD_PRIV int srd_call_sub_decoder_end(struct srd_decoder_inst *di, char **error);
-
 /**
  * @file
  *
@@ -425,87 +423,81 @@ SRD_PRIV struct srd_pd_callback *srd_pd_output_callback_find(
 	return pd_cb;
 }
 
-SRD_API int srd_session_end(struct srd_session *sess, char **error)
+/* Finalize bottom-up so output from end() reaches live stacked decoders. */
+static int end_decoder_stack(struct srd_decoder_inst *decoder_instance,
+		uint64_t capture_end_sample, char **error)
 {
-	GSList *d;
-	struct srd_decoder_inst *di;
-	PyGILState_STATE gstate;
-	PyObject *py_res;
-	int ret;
+	PyObject *end_result, *python_end_sample;
+	GSList *stacked_decoder;
+	int attribute_result;
 
-	if (!sess || !sess->di_list){
-		return SRD_ERR;
+	if (PyObject_HasAttrString(decoder_instance->py_inst, "end")) {
+		python_end_sample = PyLong_FromUnsignedLongLong(capture_end_sample);
+		if (!python_end_sample)
+			goto python_error;
+		attribute_result = PyObject_SetAttrString(decoder_instance->py_inst,
+				"last_samplenum", python_end_sample);
+		Py_DECREF(python_end_sample);
+		if (attribute_result < 0)
+			goto python_error;
+		end_result = PyObject_CallMethod(decoder_instance->py_inst,
+				"end", NULL);
+		if (!end_result)
+			goto python_error;
+		Py_DECREF(end_result);
 	}
 
-	gstate = PyGILState_Ensure();
-
-	for (d = sess->di_list; d; d = d->next)
-	{
-		di = d->data;
-
-		if (PyObject_HasAttrString(di->py_inst, "end"))
-		{
-			//set the last sample index
-			PyObject *py_cur_samplenum = PyLong_FromUnsignedLongLong(di->abs_cur_samplenum);
-            PyObject_SetAttrString(di->py_inst, "last_samplenum", py_cur_samplenum);
-            Py_DECREF(py_cur_samplenum);
-
-			py_res = PyObject_CallMethod(di->py_inst, "end", NULL);
-
-			if (!py_res)
-			{ 
-				srd_exception_catch(error, "Protocol decoder instance %s",
-									di->inst_id);
-				PyGILState_Release(gstate);
-				return SRD_ERR_PYTHON;
-			}
-		}
-
-		if (di->next_di != NULL){
-			ret = srd_call_sub_decoder_end(di, error);
-			if (ret != SRD_OK){
-				PyGILState_Release(gstate);
-				return ret;
-			}
-		}
+	for (stacked_decoder = decoder_instance->next_di; stacked_decoder;
+			stacked_decoder = stacked_decoder->next) {
+		if (end_decoder_stack(stacked_decoder->data,
+				capture_end_sample, error) != SRD_OK)
+			return SRD_ERR_PYTHON;
 	}
 
-	PyGILState_Release(gstate);
 	return SRD_OK;
+
+python_error:
+	srd_exception_catch(error, "Protocol decoder instance %s",
+			decoder_instance->inst_id);
+	return SRD_ERR_PYTHON;
 }
 
-
-SRD_PRIV int srd_call_sub_decoder_end(struct srd_decoder_inst *di, char **error)
+/**
+ * Finalize the session's decoder stacks from the bottom up.
+ *
+ * Pass the root decoder's final sample to each decoder that defines end().
+ *
+ * @param session The session to finalize.
+ * @param error Optional location for details of a Python exception.
+ *
+ * @return SRD_OK, SRD_ERR_ARG for a missing session or decoder list, or
+ *         SRD_ERR_PYTHON when a decoder cannot be finalized.
+ *
+ * @since 1.2.0
+ */
+SRD_API int srd_session_end(struct srd_session *session, char **error)
 {
-	assert(di && di->next_di);
+	GSList *root_decoder;
+	struct srd_decoder_inst *decoder_instance;
+	PyGILState_STATE python_gil_state;
+	int result;
 
-	GSList *l;
-	struct srd_decoder_inst *sub_dec;
-	PyObject *py_res; 
+	if (!session || !session->di_list)
+		return SRD_ERR_ARG;
 
-	for (l = di->next_di; l; l = l->next){
-		sub_dec = l->data;
-
-		if (PyObject_HasAttrString(sub_dec->py_inst, "end"))
-		{
-			py_res = PyObject_CallMethod(sub_dec->py_inst, "end", NULL);
-
-			if (!py_res)
-			{ 
-				srd_exception_catch(error, "Protocol decoder instance %s",
-									sub_dec->inst_id);
-				return SRD_ERR_PYTHON;
-			}
-		}
-
-		//next level decoder
-		if (sub_dec->next_di != NULL){
-			if (srd_call_sub_decoder_end(sub_dec, error) != SRD_OK)
-				return SRD_ERR_PYTHON;
-		}
+	result = SRD_OK;
+	python_gil_state = PyGILState_Ensure();
+	for (root_decoder = session->di_list; root_decoder;
+			root_decoder = root_decoder->next) {
+		decoder_instance = root_decoder->data;
+		result = end_decoder_stack(decoder_instance,
+				decoder_instance->abs_cur_samplenum, error);
+		if (result != SRD_OK)
+			break;
 	}
+	PyGILState_Release(python_gil_state);
 
-	return SRD_OK;
+	return result;
 }
 
 /** @} */
