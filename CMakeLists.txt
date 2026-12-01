@@ -656,6 +656,27 @@ endif()
 message(STATUS "Output dir: ${CMAKE_CURRENT_SOURCE_DIR}/build.dir")
 set(EXECUTABLE_OUTPUT_PATH "${CMAKE_CURRENT_SOURCE_DIR}/build.dir")
 
+# Keep an uninstalled build runnable with the same layout used by the GUI's
+# resource lookup. Run on every build so changes to Python decoders are copied
+# even when the executable does not need to be relinked.
+add_custom_target(DSView_runtime ALL
+	COMMAND ${CMAKE_COMMAND} -E copy_directory
+		"${CMAKE_CURRENT_SOURCE_DIR}/libsigrokdecode4DSL/decoders"
+		"${EXECUTABLE_OUTPUT_PATH}/decoders"
+	COMMAND ${CMAKE_COMMAND} -E copy_directory
+		"${CMAKE_CURRENT_SOURCE_DIR}/DSView/res"
+		"${EXECUTABLE_OUTPUT_PATH}/res"
+	COMMAND ${CMAKE_COMMAND} -E copy_directory
+		"${CMAKE_CURRENT_SOURCE_DIR}/DSView/demo"
+		"${EXECUTABLE_OUTPUT_PATH}/demo"
+	COMMAND ${CMAKE_COMMAND} -E copy_directory
+		"${CMAKE_CURRENT_SOURCE_DIR}/lang"
+		"${EXECUTABLE_OUTPUT_PATH}/lang"
+	COMMENT "Copying DSView runtime resources"
+	VERBATIM
+)
+add_dependencies(DSView DSView_runtime)
+
 #===============================================================================
 #= Installation
 #-------------------------------------------------------------------------------
