@@ -501,14 +501,16 @@ namespace pv
 
             if (mode == LOGIC)
             {
-#if defined(__x86_64__) || defined(_M_X64)
+#if QT_POINTER_SIZE == 8
                 sw_depth = LogicMaxSWDepth64;
-#elif defined(__i386) || defined(_M_IX86)
+#elif QT_POINTER_SIZE == 4
                 int ch_num = _session->get_ch_num(SR_CHANNEL_LOGIC);
                 if (ch_num <= 0)
                     sw_depth = LogicMaxSWDepth32;
                 else
                     sw_depth = LogicMaxSWDepth32 / ch_num;
+#else
+#error Unsupported pointer size
 #endif
             }
             else
