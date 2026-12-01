@@ -124,6 +124,12 @@ fields = {
     },
 }
 
+
+def get_data_nibble(pin_values):
+    return (pin_values[2] | pin_values[3] << 1 |
+            pin_values[4] << 2 | pin_values[5] << 3)
+
+
 class Decoder(srd.Decoder):
     api_version = 3
     id = 'lpc'
@@ -132,8 +138,12 @@ class Decoder(srd.Decoder):
     desc = 'Protocol for low-bandwidth devices on PC mainboards.'
     license = 'gplv2+'
     inputs = ['logic']
-    outputs = []
+    outputs = ['lpc']
     tags = ['PC']
+    options = (
+        {'id': 'sample_edge', 'desc': 'Sample clock edge', 'default': 'falling',
+         'values': ('falling', 'rising')},
+    )
     channels = (
         {'id': 'lframe', 'name': 'LFRAME#', 'desc': 'Frame', 'idn':'dec_lpc_chan_lframe'},
         {'id': 'lclk',   'name': 'LCLK',    'desc': 'Clock', 'idn':'dec_lpc_chan_lclk'},
@@ -167,382 +177,275 @@ class Decoder(srd.Decoder):
         ('warnings', 'Warnings', (0,)),
     )
 
+
     def __init__(self):
         self.reset()
 
     def reset(self):
         self.state = 'IDLE'
-        self.oldlclk = -1
-        self.samplenum = 0
-        self.lad = -1
-        self.addr = 0
-        self.direction = 0
-        self.cur_nibble = 0
-        self.cycle_type = -1
-        self.databyte = 0
-        self.tarcount = 0
-        self.synccount = 0
-        self.timeoutcount = 0
-        self.oldpins = None
-        self.ss_block = self.es_block = None
-        self.oldlframe = -1
+        self.transaction = None
+        self.transaction_start_sample = self.field_start_sample = 0
+        self.field_nibble_count = self.field_value = 0
+        self.reset_asserted = False
+        self.start_pending = False
+        self.pending_clock = None
 
     def start(self):
-        self.out_ann = self.register(srd.OUTPUT_ANN)
+        self.annotation_output = self.register(srd.OUTPUT_ANN)
+        self.python_output = self.register(srd.OUTPUT_PYTHON)
 
-    def putb(self, data):
-        self.put(self.ss_block, self.es_block, self.out_ann, data)
+    def annotate(self, start_sample, end_sample, kind, text):
+        self.put(start_sample, end_sample, self.annotation_output, [kind, [text]])
 
-    def handle_get_start(self, lframe):
-        # LAD[3:0]: START field (1 clock cycle).
+    def warning(self, start_sample, end_sample, text):
+        self.annotate(start_sample, end_sample, 0, text)
+        if self.transaction is not None:
+            self.transaction['warnings'].append(text)
 
-        # The last value of LAD[3:0] before LFRAME# gets de-asserted is what
-        # the peripherals must use. However, the host can keep LFRAME# asserted
-        # multiple clocks, and we output all START fields that occur, even
-        # though the peripherals are supposed to ignore all but the last one.
-        self.es_block = self.samplenum
-        self.putb([1, [fields['START'][self.oldlad], 'START', 'St', 'S']])
-        self.ss_block = self.samplenum
+    def begin_transaction(self):
+        self.transaction = dict(
+            start=self.start_field, cycle_type='', direction='',
+            address=None, data=[], status='ok', warnings=[])
 
+    def end(self):
+        if self.pending_clock is not None:
+            pin_values, start_sample = self.pending_clock
+            self.pending_clock = None
+            self.step(pin_values[0], get_data_nibble(pin_values),
+                      pin_values[6] if self.has_channel(6) else 1,
+                      start_sample, self.last_samplenum)
+        if self.transaction is not None:
+            reason = 'Capture ended during ' + self.state
+            self.transaction.update(
+                reason=reason, incomplete_field=self.state,
+                field_nibble_count=self.field_nibble_count,
+                field_value=self.field_value)
+            self.warning(self.transaction_start_sample,
+                         self.last_samplenum, reason)
+            self.finish(self.last_samplenum, 'incomplete')
 
-        # LFRAME# is asserted (low). Wait until it gets de-asserted again
-        # (the host is allowed to keep it asserted multiple clocks).
-        if lframe != 1:
-            return
-
-        if (self.oldlad == 0b0000 or self.oldlad == 0b0101):
-            self.start_field = self.oldlad
-            self.state = 'GET CT/DR'
-        elif (self.oldlad == 0b1101 or self.oldlad == 0b1110):
-            self.start_field = self.oldlad
-            if (self.oldlad == 0b1110):
-                self.direction = True
-            else:
-                self.direction = False
-            self.state = 'GET FW IDSEL'
-        else:
-            self.state = 'IDLE'
-
-    def handle_get_ct_dr(self):
-        # LAD[3:0]: Cycle type / direction field (1 clock cycle).
-
-        self.cycle_type = fields['CT_DR'][self.oldlad]
-        self.direction = fields['CT_DR_WR'][self.oldlad]
-
-        # TODO: Warning/error on invalid cycle types.
-        if self.cycle_type == 'Reserved':
-            self.putb([0, ['Invalid cycle type (%s)' % self.oldlad_bits]])
-
-        self.es_block = self.samplenum
-        self.putb([2, ['Cycle type: %s' % self.cycle_type]])
-        self.ss_block = self.samplenum
-
-        self.state = 'GET ADDR'
-        self.addr = 0
-        self.cur_nibble = 0
-
-    def handle_get_fw_idsel(self):
-        # LAD[3:0]: IDSEL field (1 clock cycle).
-        self.es_block = self.samplenum
-        s = 'IDSEL: 0x%%0%dx' % self.oldlad
-        self.putb([3, [s % self.oldlad]])
-        self.ss_block = self.samplenum
-
-        self.state = 'GET FW ADDR'
-        self.addr = 0
-        self.cur_nibble = 0
-
-    def handle_get_fw_addr(self):
-        # LAD[3:0]: ADDR field (7 clock cycles).
-        addr_nibbles = 7 # Address is 28bits.
-
-        # Addresses are driven MSN-first.
-        offset = ((addr_nibbles - 1) - self.cur_nibble) * 4
-        if (offset < 0):
-            self.putb([0, ['Warning: Invalid address shift: %d' % offset]])
-            self.state = 'IDLE'
-            return
-        self.addr |= (self.oldlad << offset)
-
-        # Continue if we haven't seen all ADDR cycles, yet.
-        if (self.cur_nibble < addr_nibbles - 1):
-            self.cur_nibble += 1
-            return
-
-        self.es_block = self.samplenum
-        s = 'Address: 0x%%0%dx' % addr_nibbles
-        self.putb([3, [s % self.addr]])
-        self.ss_block = self.samplenum
-
-        self.state = 'GET FW MSIZE'
-
-    def handle_get_fw_msize(self):
-        # LAD[3:0]: MSIZE field (1 clock cycle).
-        self.es_block = self.samplenum
-        s = 'MSIZE: 0x%%0%dx' % self.oldlad
-        self.putb([3, [s % self.oldlad]])
-        self.ss_block = self.samplenum
-        self.msize = self.oldlad
-
-        if self.direction == 1:
-            self.state = 'GET FW DATA'
-            self.cycle_count = 0
-            self.dataword = 0
-            self.cur_nibble = 0
-        else:
-            self.state = 'GET TAR'
-            self.tar_count = 0
-
-    def handle_get_addr(self):
-        # LAD[3:0]: ADDR field (4/8/0 clock cycles).
-
-        # I/O cycles: 4 ADDR clocks. Memory cycles: 8 ADDR clocks.
-        # DMA cycles: no ADDR clocks at all.
-        if self.cycle_type in ('I/O read', 'I/O write'):
-            addr_nibbles = 4 # Address is 16bits.
-        elif self.cycle_type in ('Memory read', 'Memory write'):
-            addr_nibbles = 8 # Address is 32bits.
-        else:
-            addr_nibbles = 0 # TODO: How to handle later on?
-
-        # Addresses are driven MSN-first.
-        offset = ((addr_nibbles - 1) - self.cur_nibble) * 4
-        if (offset < 0):
-            self.putb([0, ['Warning: Invalid address shift: %d' % offset]])
-            self.state = 'IDLE'
-            return
-        self.addr |= (self.oldlad << offset)
-
-        # Continue if we haven't seen all ADDR cycles, yet.
-        if (self.cur_nibble < addr_nibbles - 1):
-            self.cur_nibble += 1
-            return
-
-        self.es_block = self.samplenum
-        s = 'Address: 0x%%0%dx' % addr_nibbles
-        self.putb([3, [s % self.addr]])
-        self.ss_block = self.samplenum
-
-        if self.direction == 1:
-            self.state = 'GET DATA'
-            self.cycle_count = 0
-        else:
-            self.state = 'GET TAR'
-            self.tar_count = 0
-
-    def handle_get_tar(self):
-        # LAD[3:0]: First TAR (turn-around) field (2 clock cycles).
-
-        self.es_block = self.samplenum
-        self.putb([4, ['TAR, cycle %d: %s' % (self.tarcount, self.oldlad_bits)]])
-        self.ss_block = self.samplenum
-
-        # On the first TAR clock cycle LAD[3:0] is driven to 1111 by
-        # either the host or peripheral. On the second clock cycle,
-        # the host or peripheral tri-states LAD[3:0], but its value
-        # should still be 1111, due to pull-ups on the LAD lines.
-        if self.oldlad_bits != '1111':
-            self.putb([0, ['TAR, cycle %d: %s (expected 1111)' % \
-                           (self.tarcount, self.oldlad_bits)]])
-
-        if (self.tarcount != 1):
-            self.tarcount += 1
-            return
-
-        self.tarcount = 0
-        self.state = 'GET SYNC'
-
-    def handle_get_sync(self, lframe):
-        # LAD[3:0]: SYNC field (1-n clock cycles).
-
-        self.sync_val = self.oldlad_bits
-        self.cycle_type = fields['SYNC'][self.oldlad]
-
-        self.es_block = self.samplenum
-        # TODO: Warnings if reserved value are seen?
-        if self.cycle_type == 'Reserved':
-            self.putb([0, ['SYNC, cycle %d: %s (reserved value)' % \
-                           (self.synccount, self.sync_val)]])
-
-        self.es_block = self.samplenum
-        self.putb([5, ['SYNC, cycle %d: %s' % (self.synccount, self.sync_val)]])
-        self.ss_block = self.samplenum
-
-        # TODO
-        if (self.cycle_type != 'Short wait' and self.cycle_type != 'Long wait'):
-            self.cycle_count = 0
-            if (lframe == 0):
-                self.state = 'GET TIMEOUT'
-            elif (self.start_field == 0b1101 or self.start_field == 0b1110):
-                self.state = 'GET FW DATA'
-                self.cycle_count = 0
-                self.dataword = 0
-                self.cur_nibble = 0
-            else:
-                self.state = 'GET DATA'
-
-    def handle_get_timeout(self):
-        # LFRAME#: tie low (4 clock cycles).
-
-        if (self.oldlframe != 0):
-            self.putb([0, ['TIMEOUT cycle, LFRAME# must be low for 4 LCLk cycles']])
-            self.timeoutcount = 0
-            self.state = 'IDLE'
-            return
-
-        self.es_block = self.samplenum
-        self.putb([6, ['Timeout %d' % self.timeoutcount]])
-        self.ss_block = self.samplenum
-
-        if (self.timeoutcount != 3):
-            self.timeoutcount += 1
-            return
-
-        self.timeoutcount = 0
+    def finish(self, end_sample, status='ok', reason=None):
+        if self.transaction is not None:
+            transaction = self.transaction
+            if reason is not None:
+                transaction['reason'] = reason
+            if status == 'ok' and transaction['warnings']:
+                status = 'invalid'
+            if status != 'ok' and transaction['warnings']:
+                transaction.setdefault('reason', '; '.join(transaction['warnings']))
+            if status in ('aborted', 'timeout'):
+                transaction.update(
+                    incomplete_field=self.state,
+                    field_nibble_count=self.field_nibble_count,
+                    field_value=self.field_value)
+            transaction['status'] = status
+            transaction['data'] = bytes(transaction['data'])
+            self.put(self.transaction_start_sample, end_sample, self.python_output,
+                     ['TRANSACTION', transaction])
+        self.transaction = None
         self.state = 'IDLE'
 
-    def handle_get_fw_data(self):
-        # LAD[3:0]: DATA field
-        if (self.msize == 0b0000):
-            data_nibbles = 2 # Data is 8bits.
-        elif (self.msize == 0b0001):
-            data_nibbles = 4 # Data is 16bits.
-        elif (self.msize == 0b0010):
-            data_nibbles = 8 # Data is 32bits.
-        elif (self.msize == 0b0100):
-            data_nibbles = 32 # Data is 128bits.
-        elif (self.msize == 0b0111):
-            data_nibbles = 256 # Data is 1024bits.
-        else:
-            self.putb([0, ['Warning: Invalid MSIZE: %d' % self.msize]])
-            self.state = 'IDLE'
+    def field(self, state, start_sample):
+        self.state = state
+        self.field_start_sample = start_sample
+        self.field_nibble_count = self.field_value = 0
+        self.short_wait_count = self.no_response_count = 0
+        self.sync_wait_value = None
+
+    def step(self, frame_value, data_nibble, reset_value, start_sample, end_sample):
+        """Consume one clock value, annotated until the next clock."""
+        if reset_value == 0:
+            if not self.reset_asserted:
+                self.finish(end_sample, 'aborted', 'LRESET# asserted')
+                self.put(start_sample, end_sample, self.python_output, ['RESET', None])
+            self.reset_asserted = True
+            return
+        self.reset_asserted = False
+
+        if frame_value == 0:
+            if self.state != 'START':
+                if self.transaction is not None:
+                    self.warning(start_sample, end_sample, 'Cycle aborted by LFRAME#')
+                    self.finish(end_sample, 'aborted', 'Cycle aborted by LFRAME#')
+                self.transaction_start_sample = start_sample
+            # The last START nibble before deassertion is authoritative.
+            self.start_field = data_nibble
+            if self.state != 'START':
+                self.begin_transaction()
+                self.field('START', start_sample)
+            self.transaction['start'] = data_nibble
+            self.state = 'START'
+            self.start_pending = False
+            self.annotate(start_sample, end_sample, 1, fields['START'][data_nibble])
             return
 
-        # Data is driven LSN-first.
-        nibble_swap = self.cur_nibble % 2
-        offset = ((data_nibbles - 1) - self.cur_nibble) * 4
-        if (nibble_swap):
-            offset += 4
-        else:
-            offset -= 4
-        if (offset < 0):
-            self.putb([0, ['Warning: Invalid data shift: %d' % offset]])
-            self.state = 'IDLE'
-            return
-        self.dataword |= (self.oldlad << offset)
-
-        # Continue if we haven't seen all DATA cycles, yet.
-        if (self.cur_nibble < data_nibbles - 1):
-            self.cur_nibble += 1
+        if self.state == 'IDLE':
             return
 
-        self.es_block = self.samplenum
-        s = 'DATA: 0x%%0%dx' % data_nibbles
-        self.putb([3, [s % self.dataword]])
-        self.ss_block = self.samplenum
+        if self.state == 'START':
+            if self.start_pending:
+                self.annotate(self.transaction_start_sample, start_sample, 1,
+                         fields['START'][self.start_field])
+                self.start_pending = False
+            if self.start_field in (0, 5):
+                self.field('CT/DR', start_sample)
+            elif self.start_field in (13, 14):
+                transaction = self.transaction
+                transaction['direction'] = 'write' if self.start_field == 14 else 'read'
+                transaction['cycle_type'] = 'Firmware memory ' + transaction['direction']
+                self.field('FW IDSEL', start_sample)
+            else:
+                self.finish(end_sample, 'unsupported',
+                            'Unsupported START nibble: 0x%x' % self.start_field)
+                return
+            # This clock already carries CT/DR or IDSEL.
 
-        self.cycle_count = 0
-        self.state = 'GET TAR2'
+        transaction = self.transaction
+        state = self.state
 
-    def handle_get_data(self):
-        # LAD[3:0]: DATA field (2 clock cycles).
+        if state == 'CT/DR':
+            transaction['cycle_type'] = fields['CT_DR'][data_nibble]
+            transaction['direction'] = 'write' if fields['CT_DR_WR'][data_nibble] else 'read'
+            self.annotate(start_sample, end_sample, 2, 'Cycle type: ' + transaction['cycle_type'])
+            if data_nibble & 1:
+                self.warning(start_sample, end_sample, 'Reserved CT/DR bit is set')
+            if data_nibble >= 8 or (transaction['start'] == 5 and data_nibble >= 4):
+                self.warning(start_sample, end_sample,
+                             'Unsupported cycle type: ' + transaction['cycle_type'])
+                self.finish(end_sample, 'unsupported')
+                return
+            self.address_nibble_count = 4 if data_nibble < 4 else 8
+            self.field('ADDR', end_sample)
 
-        # Data is driven LSN-first.
-        if (self.cycle_count == 0):
-            self.databyte = self.oldlad
-        elif (self.cycle_count == 1):
-            self.databyte |= (self.oldlad << 4)
-        else:
-            self.putb([0, ['Warning: Invalid cycle_count: %d' % self.cycle_count]])
-            self.state = 'IDLE'
-            return
+        elif state == 'FW IDSEL':
+            transaction['idsel'] = data_nibble
+            self.annotate(start_sample, end_sample, 3, 'IDSEL: 0x%x' % data_nibble)
+            self.address_nibble_count = 7
+            self.field('ADDR', end_sample)
 
-        if (self.cycle_count != 1):
-            self.cycle_count += 1
-            return
+        elif state == 'ADDR':
+            self.field_value = (self.field_value << 4) | data_nibble
+            self.field_nibble_count += 1
+            if self.field_nibble_count == self.address_nibble_count:
+                transaction['address'] = self.field_value
+                self.annotate(self.field_start_sample, end_sample, 3, 'Address: 0x%0*x' %
+                         (self.address_nibble_count, self.field_value))
+                if transaction['start'] in (13, 14):
+                    self.field('FW MSIZE', end_sample)
+                else:
+                    self.data_size_bytes = 1
+                    self.field(
+                        'DATA' if transaction['direction'] == 'write' else 'TAR', end_sample)
 
-        self.es_block = self.samplenum
-        self.putb([7, ['DATA: 0x%02x' % self.databyte]])
-        self.ss_block = self.samplenum
+        elif state == 'FW MSIZE':
+            self.annotate(start_sample, end_sample, 3, 'MSIZE: 0x%x' % data_nibble)
+            self.data_size_bytes = {0: 1, 1: 2, 2: 4, 4: 16, 7: 128}.get(data_nibble)
+            if self.data_size_bytes is None:
+                self.warning(start_sample, end_sample, 'Invalid firmware MSIZE: %d' % data_nibble)
+                self.finish(end_sample, 'invalid')
+                return
+            self.field('DATA' if transaction['direction'] == 'write' else 'TAR', end_sample)
 
-        self.cycle_count = 0
-        self.state = 'GET TAR2'
+        elif state == 'DATA':
+            if self.field_nibble_count % 2 == 0:
+                self.field_value = data_nibble
+            else:
+                self.field_value |= data_nibble << 4
+                transaction['data'].append(self.field_value)
+            self.field_nibble_count += 1
+            if self.field_nibble_count == self.data_size_bytes * 2:
+                self.annotate(self.field_start_sample, end_sample, 7,
+                         'DATA: 0x' + bytes(transaction['data']).hex())
+                self.field('TAR' if transaction['direction'] == 'write' else 'TAR2', end_sample)
 
-    def handle_get_tar2(self):
-        # LAD[3:0]: Second TAR field (2 clock cycles).
+        elif state in ('TAR', 'TAR2'):
+            self.annotate(start_sample, end_sample, 4 if state == 'TAR' else 8,
+                     'TAR, cycle %d: %s' %
+                     (self.field_nibble_count, format(data_nibble, '04b')))
+            if data_nibble != 15:
+                self.warning(start_sample, end_sample, '%s expected 1111, got %s' %
+                             (state, format(data_nibble, '04b')))
+            self.field_nibble_count += 1
+            if self.field_nibble_count == 2:
+                if state == 'TAR2':
+                    self.finish(end_sample, transaction['status'])
+                else:
+                    self.field('SYNC', end_sample)
 
-        self.es_block = self.samplenum
-        self.putb([8, ['TAR, cycle %d: %s' % (self.tarcount, self.oldlad_bits)]])
-        self.ss_block = self.samplenum
+        elif state == 'SYNC':
+            self.annotate(start_sample, end_sample, 5, 'SYNC, cycle %d: %s' %
+                     (self.field_nibble_count, format(data_nibble, '04b')))
+            self.field_nibble_count += 1
+            if data_nibble in (5, 6):
+                if (self.sync_wait_value is not None and
+                        data_nibble != self.sync_wait_value):
+                    self.warning(start_sample, end_sample,
+                                 'SYNC wait type changed within transaction')
+                self.sync_wait_value = data_nibble
+            if data_nibble == 5:
+                self.short_wait_count += 1
+                self.no_response_count = 0
+                if self.short_wait_count > 8:
+                    self.timeout(end_sample, 'Short SYNC wait exceeded 8 clocks')
+                return
+            if data_nibble == 6:
+                self.short_wait_count = self.no_response_count = 0
+                return
+            if data_nibble == 15:
+                self.no_response_count += 1
+                self.short_wait_count = 0
+                if self.no_response_count == 3:
+                    self.timeout(end_sample, 'No SYNC response for 3 clocks')
+                return
+            if data_nibble == 0:
+                # Writes: DATA -> TAR -> SYNC -> TAR2.
+                # Reads: TAR -> SYNC -> DATA -> TAR2.
+                self.field(
+                    'TAR2' if transaction['direction'] == 'write' else 'DATA', end_sample)
+            elif data_nibble == 10:
+                transaction['status'] = 'error'
+                self.warning(start_sample, end_sample, 'Peripheral reported SYNC error')
+                self.field(
+                    'TAR2' if transaction['direction'] == 'write' else 'DATA',
+                    end_sample)
+            else:
+                self.warning(start_sample, end_sample,
+                             'Invalid SYNC value: ' + format(data_nibble, '04b'))
+                self.finish(end_sample, 'invalid')
 
-        # On the first TAR clock cycle LAD[3:0] is driven to 1111 by
-        # either the host or peripheral. On the second clock cycle,
-        # the host or peripheral tri-states LAD[3:0], but its value
-        # should still be 1111, due to pull-ups on the LAD lines.
-        if self.oldlad_bits != '1111':
-            self.putb([0, ['Warning: TAR, cycle %d: %s (expected 1111)'
-                           % (self.tarcount, self.oldlad_bits)]])
-
-        if (self.tarcount != 1):
-            self.tarcount += 1
-            return
-
-        self.tarcount = 0
-        self.state = 'IDLE'
+    def timeout(self, end_sample, reason):
+        self.transaction['reason'] = reason
+        self.warning(self.field_start_sample, end_sample, reason)
+        self.annotate(self.field_start_sample, end_sample, 6, reason)
+        self.finish(end_sample, 'timeout')
 
     def decode(self):
+        has_reset_channel = self.has_channel(6)
+        sample_edge = 'f' if self.options['sample_edge'] == 'falling' else 'r'
+        pin_values = self.wait({1: sample_edge})
         while True:
-
-            # Only look at the signals upon rising LCLK edges. The LPC clock
-            # is the same as the PCI clock (which is sampled at rising edges).
-            (lframe, lclk, lad0, lad1, lad2, lad3, lreset, ldrq, serirq, clkrun, lpme, lpcpd, lsmi) = self.wait({1: 'r'})
-
-            # Store LAD[3:0] bit values (one nibble) in local variables.
-            # Most (but not all) states need this.
-            lad = (lad3 << 3) | (lad2 << 2) | (lad1 << 1) | lad0
-            lad_bits = '{:04b}'.format(lad)
-            # self.putb([0, ['LAD: %s' % lad_bits]])
-
-            # TODO: Only memory read/write is currently supported/tested.
-
-            # Detect host cycle abort requests
-            if (lframe == 0) and (self.oldlframe == 0):
-                self.state = 'GET TIMEOUT'
-
-            # State machine
-            if self.state == 'IDLE':
-                # A valid LPC cycle starts with LFRAME# being asserted (low).
-                if lframe == 0:
-                    self.ss_block = self.samplenum
-                    self.state = 'GET START'
-                    self.lad = -1
-                else:
-                    self.wait({0: 'f'})
-            elif self.state == 'GET START':
-                self.handle_get_start(lframe)
-            elif self.state == 'GET CT/DR':
-                self.handle_get_ct_dr()
-            elif self.state == 'GET ADDR':
-                self.handle_get_addr()
-            elif self.state == 'GET FW IDSEL':
-                self.handle_get_fw_idsel()
-            elif self.state == 'GET FW ADDR':
-                self.handle_get_fw_addr()
-            elif self.state == 'GET FW MSIZE':
-                self.handle_get_fw_msize()
-            elif self.state == 'GET TAR':
-                self.handle_get_tar()
-            elif self.state == 'GET SYNC':
-                self.handle_get_sync(lframe)
-            elif self.state == 'GET TIMEOUT':
-                self.handle_get_timeout()
-            elif self.state == 'GET FW DATA':
-                self.handle_get_fw_data()
-            elif self.state == 'GET DATA':
-                self.handle_get_data()
-            elif self.state == 'GET TAR2':
-                self.handle_get_tar2()
-
-            self.oldlframe = lframe
-            self.oldlad = lad
-            self.oldlad_bits = lad_bits
+            # Buffer one edge so annotation ends are clock boundaries.
+            start_sample = self.samplenum
+            self.pending_clock = (pin_values, start_sample)
+            next_pin_values = self.wait({1: sample_edge})
+            end_sample = self.samplenum
+            self.step(pin_values[0], get_data_nibble(pin_values),
+                      pin_values[6] if has_reset_channel else 1,
+                      start_sample, end_sample)
+            self.pending_clock = None
+            pin_values = next_pin_values
+            if (self.state == 'IDLE' and pin_values[0] == 1 and
+                    (not has_reset_channel or pin_values[6] == 1 or self.reset_asserted)):
+                wait_conditions = [{0: 'f'}]
+                if has_reset_channel:
+                    wait_conditions.append({6: 'e'})
+                event_pin_values = self.wait(wait_conditions)
+                if event_pin_values[0] == 0:
+                    # Preserve START when frame assertion coincides with
+                    # the selected clock edge at the capture resolution.
+                    self.transaction_start_sample = self.samplenum
+                    self.start_field = get_data_nibble(event_pin_values)
+                    self.begin_transaction()
+                    self.field('START', self.samplenum)
+                    self.start_pending = True
+                pin_values = self.wait({1: sample_edge})
