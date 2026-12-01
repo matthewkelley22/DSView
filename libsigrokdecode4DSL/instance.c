@@ -935,70 +935,75 @@ static gboolean all_terms_match(struct srd_decoder_inst *di,
 	return TRUE;
 }
 
-static gboolean 
-find_match(struct srd_decoder_inst *di)
+static gboolean find_match(struct srd_decoder_inst *di)
 {
-    uint64_t j;
+	uint64_t j;
 	GSList *l, *cond;
-    gboolean skip_allow;
-    gboolean all_skip_allow = TRUE;
+	gboolean skip_allow;
+	gboolean all_skip_allow;
 
 	/* Caller ensures di != NULL. */
 
 	/* Check whether the condition list is NULL/empty. */
-    if (!di->condition_list) {
-        srd_dbg("NULL/empty condition list, automatic match.");
-        return TRUE;
-    }
+	if (!di->condition_list) {
+		srd_dbg("NULL/empty condition list, automatic match.");
+		return TRUE;
+	}
 
 	/* Check whether we have any non-NULL conditions. */
-    if (!have_non_null_conds(di)) {
-        srd_dbg("Only NULL conditions in list, automatic match.");
-        return TRUE;
-    }
+	if (!have_non_null_conds(di)) {
+		srd_dbg("Only NULL conditions in list, automatic match.");
+		return TRUE;
+	}
 
-    /* di->match_array is 0 here. Create a new GArray. */
-    di->match_array = 0;
+	/* di->match_array is 0 here. Create a new GArray. */
+	di->match_array = 0;
 
-	/* Sample 0: Set di->old_pins_array for SRD_INITIAL_PIN_SAME_AS_SAMPLE0 pins. */
-    if (di->first_pos) {
-        di->first_pos = FALSE;
+	/* Set the initial pin values from sample zero when requested. */
+	if (di->first_pos) {
+		di->first_pos = FALSE;
 		update_old_pins_array_initial_pins(di);
-    }
+	}
 
-    if (di->abs_cur_matched)
-        di->abs_cur_samplenum++;
+	if (di->abs_cur_matched) {
+		di->abs_cur_samplenum++;
+		/*
+		 * Do not skip the first sample of the next chunk after
+		 * advancing past the final matched sample.
+		 */
+		if (di->abs_cur_samplenum >= di->abs_end_samplenum)
+			di->abs_cur_matched = FALSE;
+	}
 
-    while (di->abs_cur_samplenum < di->abs_end_samplenum) {
+	all_skip_allow = TRUE;
+	while (di->abs_cur_samplenum < di->abs_end_samplenum) {
+		/* Check every condition, even if one already matched. */
+		for (l = di->condition_list, j = 0; l; l = l->next, j++) {
+			cond = l->data;
+			if (!cond)
+				continue;
 
-        /* Check whether the current sample matches at least one of the conditions (logical OR). */
-        /* IMPORTANT: We need to check all conditions, even if there was a match already! */
-        for (l = di->condition_list, j = 0; l; l = l->next, j++) {
-            cond = l->data;
-            if (!cond)
-                continue;
+			/* All terms in 'cond' must match (logical AND). */
+			if (all_terms_match(di, cond, &skip_allow)) {
+				all_skip_allow = FALSE;
+				di->match_array |= (1 << j);
+			} else {
+				all_skip_allow &= skip_allow;
+			}
+		}
 
-            /* All terms in 'cond' must match (logical AND). */
-            if (all_terms_match(di, cond, &skip_allow)) {
-                all_skip_allow = FALSE;
-                di->match_array |= (1 << j);
-            } else {
-                all_skip_allow &= skip_allow;
-            }
-        }
+		update_old_pins_array(di);
 
-        update_old_pins_array(di);
+		/* If at least one condition matched we're done. */
+		di->abs_cur_matched = (di->match_array != 0);
+		if (di->abs_cur_matched)
+			return TRUE;
 
-        /* If at least one condition matched we're done. */
-        di->abs_cur_matched = (di->match_array != 0);
-        if (di->abs_cur_matched)
-            return TRUE;
-
-        if (all_skip_allow)
-            di->abs_cur_samplenum = di->abs_end_samplenum;
-        else
-            di->abs_cur_samplenum++;
-    }
+		if (all_skip_allow)
+			di->abs_cur_samplenum = di->abs_end_samplenum;
+		else
+			di->abs_cur_samplenum++;
+	}
 
 	return FALSE;
 }
