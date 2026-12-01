@@ -105,13 +105,17 @@ bool AppControl::Init()
   
 #endif
     
-    //the python script path of decoder
-    char path[256] = {0};
-    QString dir = GetDecodeScriptDir();   
-    strcpy(path, dir.toUtf8().data());
+    // Locate the Python decoder scripts.
+    const QString decoderDirectory = GetDecodeScriptDir();
+    if (decoderDirectory.isEmpty())
+    {
+        dsv_err("ERROR: protocol decoder directory was not found.");
+        return false;
+    }
+    const QByteArray decoderDirectoryUtf8 = decoderDirectory.toUtf8();
 
     // Initialise libsigrokdecode
-    if (srd_init(path) != SRD_OK)
+    if (srd_init(decoderDirectoryUtf8.constData()) != SRD_OK)
     { 
         dsv_err("ERROR: libsigrokdecode init failed.");
         return false;
@@ -123,6 +127,14 @@ bool AppControl::Init()
         dsv_err("ERROR: load the protocol decoders failed.");
         return false;
     }
+
+    if (!srd_decoder_list())
+    {
+        dsv_err("ERROR: no protocol decoders loaded from '%s'.", decoderDirectoryUtf8.constData());
+        return false;
+    }
+    dsv_info("Loaded %u protocol decoders from '%s'.",
+        g_slist_length(const_cast<GSList*>(srd_decoder_list())), decoderDirectoryUtf8.constData());
  
     return true;
 }
