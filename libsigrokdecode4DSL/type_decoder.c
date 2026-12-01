@@ -739,50 +739,67 @@ static int get_term_type(const char *v)
 /**
  * Get the pin values at the current sample number.
  *
- * @param di The decoder instance to use. Must not be NULL.
- *           The number of channels must be >= 1.
+ * Replace the cached tuple with a snapshot of the current pin values.
+ * Previously returned tuples may still be held by the Python decoder.
  *
- * @return A newly allocated PyTuple containing the pin values at the
- *         current sample number.
+ * @param decoder_instance A non-NULL decoder instance with at least one channel.
+ *
+ * @return SRD_OK on success, or a negative error code.
  */
-static int get_current_pinvalues(const struct srd_decoder_inst *di)
+static int get_current_pinvalues(struct srd_decoder_inst *decoder_instance)
 {
-	int i;
-	uint8_t sample;
-	const uint8_t *sample_pos;
-    int bit_offset;
-	PyGILState_STATE gstate;
+	int channel_index, channel_count, bit_offset;
+	uint64_t sample_offset;
+	uint8_t pin_value;
+	const uint8_t *sample_position;
+	PyGILState_STATE python_gil_state;
+	PyObject *pin_values_snapshot, *python_pin_value;
 
-	if (!di) {
+	if (!decoder_instance) {
 		srd_err("Invalid decoder instance.");
-        return SRD_ERR_ARG;
+		return SRD_ERR_ARG;
 	}
 
-	gstate = PyGILState_Ensure();
+	python_gil_state = PyGILState_Ensure();
 
-	for (i = 0; i < di->dec_num_channels; i++) {
-		/* A channelmap value of -1 means "unused optional channel". */
-		if (di->dec_channelmap[i] == -1) {
-			/* Value of unused channel is 0xff, instead of 0 or 1. 
-			   Done set -1 by srd_inst_channel_set_all()
-			*/
-            PyTuple_SetItem(di->py_pinvalues, i, PyLong_FromLong(0xff));
+	channel_count = decoder_instance->dec_num_channels;
+	pin_values_snapshot = PyTuple_New(channel_count);
+	if (!pin_values_snapshot)
+		goto release_gil;
+
+	sample_offset = decoder_instance->abs_cur_samplenum -
+			decoder_instance->abs_start_samplenum;
+	bit_offset = sample_offset % 8;
+	for (channel_index = 0; channel_index < channel_count; channel_index++) {
+		if (decoder_instance->dec_channelmap[channel_index] == -1) {
+			/* Return 0xff for an unused optional channel. */
+			pin_value = 0xff;
+		} else if (!decoder_instance->inbuf[channel_index]) {
+			pin_value = !!decoder_instance->inbuf_const[channel_index];
 		} else {
-            if (*(di->inbuf + i) == NULL) {
-                sample = *(di->inbuf_const + i) ? 1 : 0;
-                PyTuple_SetItem(di->py_pinvalues, i, PyLong_FromLong(sample));
-            } else {
-                sample_pos = *(di->inbuf + i) + ((di->abs_cur_samplenum - di->abs_start_samplenum) / 8);
-                bit_offset = (di->abs_cur_samplenum - di->abs_start_samplenum) % 8;
-                sample = *sample_pos & (1 << bit_offset) ? 1 : 0;
-                PyTuple_SetItem(di->py_pinvalues, i, PyLong_FromLong(sample));
-            }
+			sample_position = decoder_instance->inbuf[channel_index] +
+					sample_offset / 8;
+			pin_value = !!(*sample_position & (1 << bit_offset));
 		}
+		python_pin_value = PyLong_FromLong(pin_value);
+		if (!python_pin_value)
+			goto free_snapshot;
+		if (PyTuple_SetItem(pin_values_snapshot, channel_index,
+				python_pin_value) < 0)
+			goto free_snapshot;
 	}
 
-	PyGILState_Release(gstate);
+	Py_XDECREF(decoder_instance->py_pinvalues);
+	decoder_instance->py_pinvalues = pin_values_snapshot;
+	PyGILState_Release(python_gil_state);
 
-    return SRD_OK;
+	return SRD_OK;
+
+free_snapshot:
+	Py_DECREF(pin_values_snapshot);
+release_gil:
+	PyGILState_Release(python_gil_state);
+	return SRD_ERR_PYTHON;
 }
 
 /**
@@ -1041,94 +1058,95 @@ static PyObject *Decoder_wait(PyObject *self, PyObject *args)
 	uint64_t skip_count;
 	gboolean found_match;
 	struct srd_decoder_inst *di;
-    PyGILState_STATE gstate; 
+	PyGILState_STATE gstate;
+	PyObject *python_sample, *python_match_mask;
 
 	if (!self || !args)
 		return NULL;
 
-    gstate = PyGILState_Ensure();
+	gstate = PyGILState_Ensure();
 
 	if (!(di = srd_inst_find_by_obj(NULL, self))) {
 		PyErr_SetString(PyExc_Exception, "decoder instance not found");
-        PyGILState_Release(gstate);
+		PyGILState_Release(gstate);
 		Py_RETURN_NONE;
 	}
 
-    ret = set_new_condition_list(di, args);
-    if (ret < 0) {
-        srd_dbg("%s: %s: Aborting wait().", di->inst_id, __func__);
-        goto err;
-    }
+	ret = set_new_condition_list(di, args);
+	if (ret < 0) {
+		srd_dbg("%s: %s: Aborting wait().", di->inst_id, __func__);
+		goto err;
+	}
 
-    if (ret == 9999) {
-        /*
-         * Empty condition list, automatic match. Arrange for the
-         * execution of regular match handling code paths such that
-         * the next available sample is returned to the caller.
-         * Make sure to skip one sample when "anywhere within the
-         * stream", yet make sure to not skip sample number 0.
-         */
-        if (!di->first_pos && di->abs_cur_samplenum)
-            skip_count = 1;
-        else if (!di->condition_list)
-            skip_count = 0;
-        else
-            skip_count = 1;
-        ret = set_skip_condition(di, skip_count);
-        if (ret < 0) {
-            srd_dbg("%s: %s: Cannot setup condition-less wait().",
-                di->inst_id, __func__);
-            goto err;
-        }
-    }
+	if (ret == 9999) {
+		/*
+		 * Empty condition list, automatic match. Arrange for the
+		 * execution of regular match handling code paths such that
+		 * the next available sample is returned to the caller.
+		 * Make sure to skip one sample when "anywhere within the
+		 * stream", yet make sure to not skip sample number 0.
+		 */
+		if (!di->first_pos && di->abs_cur_samplenum)
+			skip_count = 1;
+		else if (!di->condition_list)
+			skip_count = 0;
+		else
+			skip_count = 1;
+		ret = set_skip_condition(di, skip_count);
+		if (ret < 0) {
+			srd_dbg("%s: %s: Cannot setup condition-less wait().",
+					di->inst_id, __func__);
+			goto err;
+		}
+	}
 
+	while (1) {
+		Py_BEGIN_ALLOW_THREADS
 
-    while (1) {
+		/* Wait for new samples to process, or termination request. */
+		g_mutex_lock(&di->data_mutex);
+		while (!di->got_new_samples && !di->want_wait_terminate)
+			g_cond_wait(&di->got_new_samples_cond, &di->data_mutex);
 
-        Py_BEGIN_ALLOW_THREADS
+		/*
+		 * Check whether any of the current condition(s) match.
+		 * Arrange for termination requests to take a code path which
+		 * won't find new samples to process, pretends to have processed
+		 * previously stored samples, and returns to the main thread,
+		 * while the termination request still gets signalled.
+		 */
+		found_match = FALSE;
 
-        /* Wait for new samples to process, or termination request. */
-        g_mutex_lock(&di->data_mutex);
-        while (!di->got_new_samples && !di->want_wait_terminate)
-            g_cond_wait(&di->got_new_samples_cond, &di->data_mutex);
+		/* Ignore return value for now, should never be negative. */
+		process_samples_until_condition_match(di, &found_match);
 
- 
-        /*
-         * Check whether any of the current condition(s) match.
-         * Arrange for termination requests to take a code path which
-         * won't find new samples to process, pretends to have processed
-         * previously stored samples, and returns to the main thread,
-         * while the termination request still gets signalled.
-         */
-        found_match = FALSE;
+		Py_END_ALLOW_THREADS
 
-        /* Ignore return value for now, should never be negative. */
-        process_samples_until_condition_match(di, &found_match);
+		if (found_match) {
+			python_sample = PyLong_FromUnsignedLongLong(
+					di->abs_cur_samplenum);
+			PyObject_SetAttrString(di->py_inst, "samplenum",
+					python_sample);
+			Py_DECREF(python_sample);
 
-        Py_END_ALLOW_THREADS
+			python_match_mask = PyLong_FromUnsignedLongLong(
+					di->match_array);
+			PyObject_SetAttrString(di->py_inst, "matched",
+					python_match_mask);
+			Py_DECREF(python_match_mask);
 
-        /* If there's a match, set self.samplenum etc. and return. */
-        if (found_match) {
-            /* Set self.samplenum to the (absolute) sample number that matched. */
-            PyObject *py_cur_samplenum = PyLong_FromUnsignedLongLong(di->abs_cur_samplenum);
-            PyObject_SetAttrString(di->py_inst, "samplenum", py_cur_samplenum);
-            Py_DECREF(py_cur_samplenum);
+			if (get_current_pinvalues(di) != SRD_OK) {
+				g_mutex_unlock(&di->data_mutex);
+				goto err;
+			}
 
-            /* Set self.matched to math_array. */
-            PyObject *py_matched = PyLong_FromUnsignedLongLong(di->match_array);
-            PyObject_SetAttrString(di->py_inst, "matched", py_matched);
-            Py_DECREF(py_matched);
+			g_mutex_unlock(&di->data_mutex);
 
-            get_current_pinvalues(di);
+			Py_INCREF(di->py_pinvalues);
+			PyGILState_Release(gstate);
+			return di->py_pinvalues;
+		}
 
-            g_mutex_unlock(&di->data_mutex);
-
-            PyGILState_Release(gstate);
-
-            Py_INCREF(di->py_pinvalues);
-            return (PyObject *)di->py_pinvalues;
-        } 
- 
 		/* No match, reset state for the next chunk. */
 		di->got_new_samples = FALSE;
 		di->handled_all_samples = TRUE;
@@ -1154,12 +1172,12 @@ static PyObject *Decoder_wait(PyObject *self, PyObject *args)
 		g_mutex_unlock(&di->data_mutex);
 	}
 
-    PyGILState_Release(gstate);
+	PyGILState_Release(gstate);
 
 	Py_RETURN_NONE;
 
 err:
-    PyGILState_Release(gstate);
+	PyGILState_Release(gstate);
 
 	return NULL;
 }
