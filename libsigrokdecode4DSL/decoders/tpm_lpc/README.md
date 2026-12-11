@@ -99,34 +99,34 @@ Nonces/HMACs are parsed but not cryptographically verified.
 Selected object lifecycle packets expose provenance; this does not establish
 a sealed object's identity or the meaning of its returned data.
 
-The **LPC TPM: Volume Master Key (VMK)** decoded-list column displays
-`Plaintext BitLocker VMK: <64 hexadecimal digits>` for a confirmed plaintext Unseal whose
-entire outData matches the supported 44-byte BitLocker key structure. Its
-12-byte little-endian header must be `2c0000000100000003200000`: size 44,
-version 1, zero reserved field, and key method 0x2003 (VMK). The remaining
-32 bytes are exposed as `unseal.bitlocker_vmk` in Python output. The annotation
-spans those key bytes only. Other payloads retain their raw Unseal data without
-a key annotation. The two saved Unseal exchanges match this layout.
+The **LPC TPM: Volume Master Key (VMK)** decoded-list column shows
+`<hexadecimal value> (<type>)` for every confirmed, successful, structurally
+valid Unseal exchange.
 
-When matching command/response session flags indicate response encryption, the
-same column displays `Ciphertext (Unseal data): <hexadecimal bytes>` for a
-confirmed, successful, structurally valid exchange. It includes the entire
-encrypted outData and spans those bytes, excluding the TPM2B length and session
-authorization. Empty encrypted data is annotated over its length field.
-The encrypted BitLocker header and key cannot be separated or recognized, so
-this value is identified as Unseal ciphertext rather than an extracted VMK.
-Invalid, incomplete, or unconfirmed exchanges do not produce column values.
-Unrecognized plaintext remains raw Unseal data; a missing BitLocker header does
-not establish encryption.
+- `Plaintext BitLocker VMK` shows the 32 key bytes from the supported 44-byte
+  clear-key structure. The structure starts with the exact 12-byte header
+  `2c0000000100000003200000`. The key bytes are also exposed as
+  `unseal.bitlocker_vmk` in Python output.
+- `AES-CCM encrypted key` shows the entire BitLocker wrapped-key entry,
+  including its header, nonce, authentication tag, and ciphertext. Recognition
+  uses the matching entry length, property entry type, and AES-CCM value type.
+- `TPM-encrypted Unseal data` shows the complete outData when TPM session flags
+  indicate response encryption.
+- `Unrecognized Unseal data` shows the raw outData when TPM session encryption
+  is off and the data matches neither recognized BitLocker structure.
+
+Each annotation spans the displayed bytes. An empty value displays as
+`<empty>` and spans its TPM2B length field. Invalid, incomplete, or
+unconfirmed exchanges produce no column value.
 
 This uses spi_tpm's separate VMK row as the presentation reference, with stricter
 whole-payload validation instead of searching arbitrary FIFO bytes for a header.
 The row title avoids "BitLocker" because DSView hides titles containing "bit"
 from the decoded list by default. Recognition establishes a supported key
 structure, not cryptographic verification that the key unlocks a volume.
-Layout references: [libbde BDE format, FVE AES-CCM unencrypted data](https://github.com/libyal/libbde/blob/main/documentation/BitLocker%20Drive%20Encryption%20%28BDE%29%20format.asciidoc)
-(version 0.0.17), and [Bordes, BitLocker, SSTIC 2011](https://www.sstic.org/media/SSTIC2011/SSTIC-actes/bitlocker/SSTIC2011-Article-bitlocker-bordes.pdf),
-section 3.3, table 5 for the VMK method. Other BitLocker layouts are unsupported.
+Layout references include the [libbde BDE format](https://github.com/libyal/libbde/blob/main/documentation/BitLocker%20Drive%20Encryption%20%28BDE%29%20format.asciidoc)
+(version 0.0.17) and [Bordes, BitLocker, SSTIC 2011](https://www.sstic.org/media/SSTIC2011/SSTIC-actes/bitlocker/SSTIC2011-Article-bitlocker-bordes.pdf),
+section 3.3, table 5 for the VMK method.
 
 ACCESS requests do not establish ownership until a valid activeLocality read.
 Release, observed loss of ownership, possible seizure, commandReady, reset, and

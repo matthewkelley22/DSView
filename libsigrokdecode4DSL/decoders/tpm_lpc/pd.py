@@ -90,7 +90,7 @@ class Decoder(srd.Decoder):
         ('response', 'TPM response'),
         ('warning', 'Warning'),
         ('packet-data', 'Packet bytes'),
-        ('bitlocker-vmk', 'Plaintext BitLocker VMK or encrypted Unseal data'),
+        ('bitlocker-vmk', 'Unseal value and type'),
     )
     annotation_rows = (
         ('registers', 'Registers', (0,)),
@@ -121,6 +121,38 @@ class Decoder(srd.Decoder):
 
     def annotate(self, start_sample, end_sample, kind, text):
         self.put(start_sample, end_sample, self.annotation_output, [kind, [text]])
+
+    def annotate_unseal_value(self, unseal, packet_buffer, tag):
+        # Skip the TPM header, optional parameterSize, and TPM2B length.
+        data_offset = 16 if tag == 0x8002 else 12
+        if unseal['status'] == 'plaintext':
+            unseal['object_provenance'] = self.object_handles.get(unseal['item_handle'])
+            bitlocker_vmk = extract_bitlocker_vmk(unseal)
+            value = unseal['data']
+            if bitlocker_vmk is not None:
+                unseal['bitlocker_vmk'] = bitlocker_vmk
+                data_offset += 12  # Skip the BitLocker clear-key header.
+                value = bitlocker_vmk
+                value_type = 'Plaintext BitLocker VMK'
+            elif (len(value) > 8 + 12 + 16 and
+                  int.from_bytes(value[:2], 'little') == len(value) and
+                  value[2:6] == b'\x00\x00\x05\x00'):
+                # FVE property entry (type 0), AES-CCM value (type 5).
+                # The eight-byte header precedes a nonce, tag, and ciphertext.
+                value_type = 'AES-CCM encrypted key'
+            else:
+                value_type = 'Unrecognized Unseal data'
+        elif 'ciphertext' in unseal:
+            value = unseal['ciphertext']
+            value_type = 'TPM-encrypted Unseal data'
+        else:
+            return
+
+        # Empty values are annotated over the two-byte TPM2B length field.
+        first_byte = data_offset if value else data_offset - 2
+        last_byte = data_offset + len(value) - 1
+        self.annotate(packet_buffer[first_byte][1], packet_buffer[last_byte][2],
+                      5, '%s (%s)' % (value.hex() or '<empty>', value_type))
 
     def locality(self, locality_number):
         if locality_number not in self.localities:
@@ -291,28 +323,7 @@ class Decoder(srd.Decoder):
             if command == 0x15e:
                 packet['unseal'] = extract_unseal(packet, command_context)
                 text += '; Unseal ' + packet['unseal']['status']
-                if packet['unseal']['status'] == 'plaintext':
-                    packet['unseal']['object_provenance'] = self.object_handles.get(
-                        packet['unseal']['item_handle'])
-                    bitlocker_vmk = extract_bitlocker_vmk(packet['unseal'])
-                    if bitlocker_vmk is not None:
-                        packet['unseal']['bitlocker_vmk'] = bitlocker_vmk
-                        # Skip the TPM header, optional parameterSize, TPM2B
-                        # length, and the 12-byte BitLocker key header.
-                        unseal_data_offset = 16 if tag == 0x8002 else 12
-                        key_start_sample = packet_buffer[unseal_data_offset + 12][1]
-                        key_end_sample = packet_buffer[unseal_data_offset + 43][2]
-                        self.annotate(key_start_sample, key_end_sample, 5,
-                                      'Plaintext BitLocker VMK: ' + bitlocker_vmk.hex())
-                elif 'ciphertext' in packet['unseal']:
-                    # Encryption covers the entire outData, including any
-                    # BitLocker header. Its key structure cannot be inspected.
-                    ciphertext = packet['unseal']['ciphertext']
-                    unseal_data_offset = 16 if tag == 0x8002 else 12
-                    first_byte = unseal_data_offset if ciphertext else unseal_data_offset - 2
-                    last_byte = unseal_data_offset + len(ciphertext) - 1
-                    self.annotate(packet_buffer[first_byte][1], packet_buffer[last_byte][2], 5,
-                                  'Ciphertext (Unseal data): ' + ciphertext.hex())
+                self.annotate_unseal_value(packet['unseal'], packet_buffer, tag)
             self.track_object_handles(packet, pending_command)
         if kind == 'command':
             text += '; execution unconfirmed'
